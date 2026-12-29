@@ -16,20 +16,54 @@ function fail(err: { message: string; code?: string; status?: number } | null | 
   let code = err?.code ?? "error";
   if (/email not confirmed/i.test(msg)) code = "email_not_confirmed";
   if (/invalid login credentials/i.test(msg)) code = "invalid_credentials";
-  if (/expired|invalid.*(otp|token)/i.test(msg)) code = "otp_invalid";
+  if (/locked|too many/i.test(msg)) code = "otp_locked";
+  else if (/expired|invalid.*(otp|token|code)/i.test(msg)) code = "otp_invalid";
   throw new BackendError(msg, code);
 }
 
 export function createSupabaseBackend(): Backend {
   const sb = getSupabase();
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+  const publishableKey = (process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY)!;
+
+  /** Calls our hardened Edge Function (`auth-otp-proxy`) which enforces server-side cooldowns & 5-try OTP lockouts. */
+  async function callOtpProxy(payload: Record<string, unknown>, includeJwt = false) {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      apikey: publishableKey,
+    };
+    if (includeJwt) {
+      const { data } = await sb.auth.getSession();
+      if (data.session?.access_token) {
+        headers.Authorization = `Bearer ${data.session.access_token}`;
+      }
+    }
+    const resp = await fetch(`${supabaseUrl}/functions/v1/auth-otp-proxy`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const json = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      code?: string;
+      access_token?: string;
+      refresh_token?: string;
+    };
+    if (!resp.ok || json.error) {
+      fail({ message: json.error ?? "Verification failed", code: json.code ?? "error", status: resp.status });
+    }
+    return json;
+  }
 
   return {
     mode: "supabase",
 
     async getSession() {
-      const { data } = await sb.auth.getSession();
-      const u = data.session?.user;
-      return u ? { userId: u.id, email: u.email ?? "" } : null;
+      // Cryptographically validate user token with Supabase Auth server (`getUser()`)
+      const { data, error } = await sb.auth.getUser();
+      if (error || !data.user) return null;
+      return { userId: data.user.id, email: data.user.email ?? "" };
     },
 
     onAuthChange(cb) {
@@ -41,28 +75,29 @@ export function createSupabaseBackend(): Backend {
     },
 
     async signUp(email, password, profile) {
-      const { error } = await sb.auth.signUp({
+      const origin = typeof window !== "undefined" ? window.location.origin : undefined;
+      await callOtpProxy({
+        action: "signup",
         email,
         password,
-        options: {
-          data: {
-            ...profile,
-            full_name: composeFullName(profile),
-            age: String(profile.age),
-          },
-        },
+        profile,
+        emailRedirectTo: origin ? `${origin}/auth/confirm` : undefined,
       });
-      if (error) fail(error);
     },
 
     async verifySignupOtp(email, token) {
-      const { error } = await sb.auth.verifyOtp({ email, token, type: "email" });
-      if (error) fail(error);
+      const res = await callOtpProxy({ action: "verify_signup", email, token });
+      if (res.access_token && res.refresh_token) {
+        const { error } = await sb.auth.setSession({
+          access_token: res.access_token,
+          refresh_token: res.refresh_token,
+        });
+        if (error) fail(error);
+      }
     },
 
     async resendSignupOtp(email) {
-      const { error } = await sb.auth.resend({ type: "signup", email });
-      if (error) fail(error);
+      await callOtpProxy({ action: "resend_signup", email });
     },
 
     async signIn(email, password) {
@@ -75,27 +110,40 @@ export function createSupabaseBackend(): Backend {
     },
 
     async sendRecoveryOtp(email) {
-      const { error } = await sb.auth.resetPasswordForEmail(email);
-      if (error) fail(error);
+      const origin = typeof window !== "undefined" ? window.location.origin : undefined;
+      await callOtpProxy({
+        action: "send_recovery",
+        email,
+        redirectTo: origin ? `${origin}/auth/confirm?next=/forgot-password%3Fverified%3D1` : undefined,
+      });
     },
 
     async verifyRecoveryOtp(email, token) {
-      const { error } = await sb.auth.verifyOtp({ email, token, type: "recovery" });
-      if (error) fail(error);
+      const res = await callOtpProxy({ action: "verify_recovery", email, token });
+      if (res.access_token && res.refresh_token) {
+        const { error } = await sb.auth.setSession({
+          access_token: res.access_token,
+          refresh_token: res.refresh_token,
+        });
+        if (error) fail(error);
+      }
     },
 
     async sendReauthOtp() {
-      const { error } = await sb.auth.reauthenticate();
-      if (error) fail(error);
+      await callOtpProxy({ action: "send_reauth" }, true);
     },
 
     async checkReauthOtp(token) {
-      // Supabase validates the re-auth nonce atomically inside updateUser().
-      return /^\d{6}$/.test(token);
+      // Strict 6-digit numeric format check; cryptographic nonce + brute-force check runs atomically in update_password_reauth
+      return /^\d{6}$/.test(token.trim());
     },
 
     async updatePassword(newPassword, nonce) {
-      const { error } = await sb.auth.updateUser(nonce ? { password: newPassword, nonce } : { password: newPassword });
+      if (nonce !== undefined) {
+        await callOtpProxy({ action: "update_password_reauth", password: newPassword, nonce }, true);
+        return;
+      }
+      const { error } = await sb.auth.updateUser({ password: newPassword });
       if (error) fail(error);
     },
 
@@ -138,8 +186,19 @@ export function createSupabaseBackend(): Backend {
     },
 
     async adminDeleteUser(id) {
-      const { error } = await sb.rpc("admin_delete_user", { target: id });
-      if (error) fail(error);
+      const { data: sess } = await sb.auth.getSession();
+      if (!sess.session?.access_token) fail({ message: "Not signed in", code: "unauthenticated" });
+      const resp = await fetch(`${supabaseUrl}/functions/v1/admin-manage-user`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          apikey: publishableKey,
+          Authorization: `Bearer ${sess.session.access_token}`,
+        },
+        body: JSON.stringify({ targetId: id }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as { error?: string };
+      if (!resp.ok || json.error) fail({ message: json.error ?? "Delete failed", code: "forbidden" });
     },
 
     async adminResetProgress(id) {
